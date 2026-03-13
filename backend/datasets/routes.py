@@ -5,6 +5,17 @@ from db import get_db_connection
 from decorators import token_required, admin_required
  
 datasets_bp = Blueprint("datasets", __name__)
+
+COST_ALIASES = [
+    "cost", "costs", "cost_price", "unit_cost", "cogs",
+    "expense", "expenses", "total_cost", "purchase_price"
+]
+
+def detect_cost_column(columns):
+    for alias in COST_ALIASES:
+        if alias in columns:
+            return alias
+    return None
  
  
 # ─────────────────────────────────────────
@@ -99,6 +110,9 @@ def upload_dataset(current_user):
  
         product_col  = find_column(df.columns, PRODUCT_COLUMN_NAMES)
         quantity_col = find_column(df.columns, QUANTITY_COLUMN_NAMES)
+        cost_col = detect_cost_column(df.columns)
+        if cost_col:
+            df[cost_col] = pd.to_numeric(df[cost_col], errors="coerce")
  
         df[date_col]    = pd.to_datetime(df[date_col], errors="coerce")
         df[revenue_col] = pd.to_numeric(df[revenue_col], errors="coerce")
@@ -125,11 +139,12 @@ def upload_dataset(current_user):
                 row[date_col].date(),
                 str(row[product_col])  if product_col  and pd.notna(row.get(product_col))  else None,
                 int(row[quantity_col]) if quantity_col and pd.notna(row.get(quantity_col)) else None,
-                float(row[revenue_col])
+                float(row[revenue_col]),
+                float(row[cost_col]) if cost_col and pd.notna(row.get(cost_col)) else None
             ))
  
         cursor.executemany(
-            "INSERT INTO sales_records (dataset_id, sale_date, product_name, quantity, revenue) VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO sales_records (dataset_id, sale_date, product_name, quantity, revenue, cost) VALUES (%s, %s, %s, %s, %s, %s)",
             rows
         )
         connection.commit()
@@ -143,7 +158,8 @@ def upload_dataset(current_user):
             "date_column":     date_col,
             "revenue_column":  revenue_col,
             "product_column":  product_col,
-            "quantity_column": quantity_col
+            "quantity_column": quantity_col,
+            "cost_column":     cost_col
         }), 201
  
     except Exception as e:
@@ -218,5 +234,58 @@ def delete_dataset(current_user, dataset_id):
  
         return jsonify({"message": "Dataset deleted successfully"}), 200
  
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    
+#Profit margin endpoint
+@datasets_bp.route("/profit-margin/<int:dataset_id>", methods=["GET"])
+@token_required
+def profit_margin(current_user, dataset_id):
+    try:
+        connection = get_db_connection()
+        cursor = connection.cursor(pymysql.cursors.DictCursor)
+        cursor.execute("""
+            SELECT sale_date, revenue, cost FROM sales_records
+            WHERE dataset_id = %s AND cost IS NOT NULL
+            ORDER BY sale_date ASC
+        """, (dataset_id,))
+        records = cursor.fetchall()
+        cursor.close()
+        connection.close()
+
+        if not records:
+            return jsonify({"has_cost_data": False}), 200
+
+        df = pd.DataFrame(records)
+        df["sale_date"] = pd.to_datetime(df["sale_date"])
+        df["revenue"]   = df["revenue"].astype(float)
+        df["cost"]      = df["cost"].astype(float)
+        df["profit"]    = df["revenue"] - df["cost"]
+        df.set_index("sale_date", inplace=True)
+
+        monthly_rev    = df["revenue"].resample("ME").sum()
+        monthly_cost   = df["cost"].resample("ME").sum()
+        monthly_profit = df["profit"].resample("ME").sum()
+        monthly_margin = (monthly_profit / monthly_rev * 100).round(2)
+
+        monthly_data = [{
+            "month":          d.strftime("%Y-%m"),
+            "revenue":        round(float(monthly_rev[d]),    2),
+            "cost":           round(float(monthly_cost[d]),   2),
+            "profit":         round(float(monthly_profit[d]), 2),
+            "margin_percent": round(float(monthly_margin[d]), 2),
+        } for d in monthly_rev.index]
+
+        return jsonify({
+            "has_cost_data":      True,
+            "total_revenue":      round(float(df["revenue"].sum()), 2),
+            "total_cost":         round(float(df["cost"].sum()),    2),
+            "total_profit":       round(float(df["profit"].sum()),  2),
+            "avg_margin":         round(float(monthly_margin.mean()), 2),
+            "best_margin_month":  monthly_margin.idxmax().strftime("%Y-%m"),
+            "worst_margin_month": monthly_margin.idxmin().strftime("%Y-%m"),
+            "monthly":            monthly_data,
+        }), 200
+
     except Exception as e:
         return jsonify({"error": str(e)}), 500
