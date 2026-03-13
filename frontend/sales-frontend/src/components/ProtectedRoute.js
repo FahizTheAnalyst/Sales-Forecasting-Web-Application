@@ -1,0 +1,12 @@
+import { Navigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+ 
+// FIX: Prevents unauthenticated users from accessing any protected page
+export default function ProtectedRoute({ children, adminOnly = false }) {
+  const { user } = useAuth();
+ 
+  if (!user) return <Navigate to="/" replace />;
+  if (adminOnly && user.role !== "admin") return <Navigate to="/dashboard" replace />;
+ 
+  return children;
+}
